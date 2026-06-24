@@ -13,7 +13,7 @@ Azure Data Lake Storage(ADLS)에 업로드하는 자동화 도구입니다.
 5. 다운로드된 엑셀 파일을 ADLS에 업로드
 6. 실행 결과 로그를 fss-webapp API로 전송
 7. **(자동 소급)** 실패 누적 날짜를 `state/failed_dates.json`에서 읽어 retry. 7일 경과분은 자동 포기.
-   > ⚠️ Container Apps Job은 컨테이너가 매 실행 초기화되어 `state/`가 보존되지 않으므로 **현재 자동 소급은 비활성(inert)** 상태다(크래시는 없음). 필요 시 Azure Files를 `/app/state`에 마운트하면 VM과 동일하게 동작한다.
+   > ⚠️ Container Apps Job은 컨테이너가 매 실행 초기화되어 `state/`가 보존되지 않으므로 **현재 자동 소급은 비활성(inert)** 상태다(크래시는 없음). 필요 시 Azure Files를 `/app/state`에 마운트하면 상태가 보존돼 자동 소급이 다시 활성화된다(과거 VM에선 디스크에 보존돼 동작했음).
 
 위 1~7은 **축평원(ekape) 잡**(`CRAWL_ONLY=ekape`) 흐름이다. **대법원 사건검색**은 별도 잡(`CRAWL_ONLY=court`)으로 분리되어 독립 스케줄로 돈다 (아래 별도 섹션).
 
@@ -34,7 +34,7 @@ Azure Data Lake Storage(ADLS)에 업로드하는 자동화 도구입니다.
 - **인증**: 사용자 할당 identity `id-fss-crawler` (KV `Key Vault Secrets User`, ACR `AcrPull`). 코드의 `DefaultAzureCredential`이 `AZURE_CLIENT_ID`로 이 identity를 사용.
 - **시크릿**: Key Vault 참조(`keyvaultref`)로 env에 주입 — 잡 정의에 평문 없음.
 - **cron은 UTC 기준** (KST = UTC + 9). 잡은 실행되면 1회 돌고 종료(scale-to-zero), 평소 컴퓨팅 비용 ~0.
-- (구) Azure VM(`fss-gradeuploader`)에서 cron+Runbook으로 운영했으며 Container Apps 이관 후 정리 예정. VM 운영 정보는 `vm` 브랜치 참고.
+- (구) Azure VM(`fss-gradeuploader`)에서 cron+Runbook으로 운영했으나 Container Apps 이관 완료 후 **2026-06-24 VM 및 관련 리소스(VNet/Bastion/NSG/Public IP/Disk/Automation 계정·Runbook/DevTestLab 종료스케줄/VM용 IAM)를 전부 삭제**했다. 현재 운영은 Container Apps Jobs **단독**. 과거 VM 운영 정보(SSH/cron/Runbook 절차)는 git `vm` 브랜치 및 `docs/VM_OPERATIONS.md`(obsolete) 참고.
 
 ## 폴더 구조
 
@@ -72,7 +72,7 @@ fss-gradeuploader/
 
 | 항목 | 권장 위치 | 이유 |
 |---|---|---|
-| Anthropic 키 | **VM `.env`의 `ANTHROPIC_API_KEY`** (또는 KV `ANTHROPIC-API-KEY`) | 다른 앱이 안 쓰는 정적 시크릿. ekape 계정처럼 KV에 둘 필요 없음 |
+| Anthropic 키 | **Key Vault `ANTHROPIC-API-KEY`** (로컬 테스트는 `.env`의 `ANTHROPIC_API_KEY`) | Container Apps는 KV에서 읽음. (구 VM 시절엔 `.env`로 충분했으나 VM 삭제됨) |
 | 사건 목록 | **Key Vault `COURT-CASES`** | webapp 관리화면이 써넣고 크롤러가 읽는 **공유 지점**이라 KV 필수 |
 
 - Anthropic 키 해석 순서: **env(`ANTHROPIC_API_KEY`) 우선 → 없으면 KV(`ANTHROPIC-API-KEY`)**. 그래서 `.env`에 넣으면 KV 시크릿을 안 만들어도 동작.
@@ -142,7 +142,7 @@ EKAPE_PW=비밀번호
 AZURE_STORAGE_CONNECTION_STRING=연결문자열
 AZURE_STORAGE_CONTAINER=컨테이너명
 
-# headless 모드 (VM/컨테이너 모두 true 필수)
+# headless 모드 (컨테이너에서 true 필수)
 CI=true
 
 # Container Apps용 — Key Vault 조회 + 실행 분기/대상일
@@ -152,7 +152,7 @@ CRAWL_ONLY=all                # 잡별 지정: ekape | court | all(기본)
 TARGET_DATE_CUTOFF_HOUR=12    # KST 이 시각 이전 실행=어제, 이후=오늘 조회 (기본 12)
 
 # 대법원 나의사건검색
-# Anthropic 키는 env 우선 → 없으면 KV(ANTHROPIC-API-KEY). VM은 아래 .env만으로 충분.
+# Anthropic 키는 env 우선 → 없으면 KV(ANTHROPIC-API-KEY). 로컬 테스트는 아래 .env만으로 충분(운영은 KV).
 ANTHROPIC_API_KEY=sk-ant-...
 # 사건 목록은 KV(COURT-CASES) 우선. 아래 COURT_CASES env는 KV 없을 때(로컬 테스트)만 사용.
 #   COURT_CASES=[{"court":"대전고등법원","caseNo":"2025나1073","party":"덕원농장영농조합법인"}]
@@ -160,7 +160,7 @@ CAPTCHA_OCR_MODEL=claude-sonnet-4-6   # 캡차 OCR 모델 (기본값)
 CAPTCHA_MAX_TRY=4                     # 캡차 재시도 횟수
 COURT_PROGRESS_API_PATH=/api/court-case-progress   # webapp 전송 경로
 
-# 잡 단위 재시도 (선택 — 미설정 시 기본 5분 간격 2회). VM 가동창(07:55~08:30) 안에 끝나야 함
+# 잡 단위 재시도 (선택 — 미설정 시 기본 5분 간격 2회)
 RETRY_INTERVAL_SEC=300
 RETRY_MAX=2
 

@@ -114,6 +114,87 @@ def dismiss_all_popups(page):
     time.sleep(1)
 
 
+def auto_accept_dialog(dialog):
+    """브라우저 네이티브 다이얼로그(alert/confirm) 자동 수락.
+
+    비밀번호 90일 경과 안내가 JS alert로 뜨는 경우 OK를 눌러줘야 진행된다.
+    이미 다른 핸들러가 처리한 다이얼로그를 다시 accept하면 예외가 나므로 무시한다.
+    """
+    try:
+        logger.info(f"브라우저 다이얼로그 자동 수락: {dialog.message[:100]}")
+        dialog.accept()
+    except Exception:
+        pass
+
+
+# 비밀번호 90일 경과 시 로그인 직후 뜨는 비밀번호변경 모달(CPHE103).
+# 흐름: 네이티브 alert(90일 안내, auto_accept_dialog가 수락) → CPHE103 모달 → btnCnclt('다음에 변경하기')
+# ID에 점(.)이 있어 #id 셀렉터는 못 쓰지만 [id$="..."] 속성 매칭은 문제 없다.
+NEXACRO_PW_CHANGE_POPUP = 'div[id*="CPHE103"]'
+NEXACRO_PW_LATER_BTN = 'div[id$="CPHE103.form.btnCnclt"]'  # '다음에 변경하기'
+# btnCnclt ID가 바뀌었을 때를 위한 문구 폴백
+PW_CHANGE_LATER_LABELS = ("다음에 변경하기", "나중에 변경하기", "다음에 변경", "나중에 변경")
+
+
+def handle_password_expiry_popups(page, first_wait_ms=1500):
+    """비밀번호 90일 이상 미변경 시 로그인 직후 뜨는 팝업 처리.
+
+    1단계 네이티브 alert는 login_ekape에서 등록한 auto_accept_dialog가 수락하고,
+    여기서는 2단계 Nexacro 비밀번호변경 모달(CPHE103)을 '다음에 변경하기'로 닫는다.
+    모달은 alert 수락 후 뒤늦게 렌더링되므로 is_visible(즉시 반환)이 아니라
+    wait_for로 실제 대기해야 한다. first_wait_ms는 첫 탐색 대기시간(ms).
+    팝업이 없으면 first_wait_ms만 기다리고 빠져나간다. 처리한 팝업 수를 반환.
+    """
+    handled = 0
+    for i in range(3):
+        # 1) 확정 셀렉터: CPHE103 모달의 '다음에 변경하기'(btnCnclt)
+        try:
+            btn = page.locator(NEXACRO_PW_LATER_BTN).first
+            btn.wait_for(state="visible", timeout=first_wait_ms if i == 0 else 1500)
+            btn.click(force=True, timeout=3000)
+            logger.info("비밀번호 변경 모달(CPHE103) → '다음에 변경하기'(btnCnclt) 클릭")
+            handled += 1
+            time.sleep(2)
+            continue
+        except PlaywrightTimeout:
+            pass  # 모달 없음 — 아래 폴백 확인으로
+        except Exception as e:
+            logger.warning(f"btnCnclt 클릭 실패: {str(e)[:100]}")
+
+        # 2) 모달은 떠 있는데 btnCnclt를 못 잡은 경우 → 문구로 폴백
+        popup_visible = False
+        try:
+            popup_visible = page.locator(NEXACRO_PW_CHANGE_POPUP).first.is_visible(timeout=700)
+        except Exception:
+            pass
+        if popup_visible:
+            clicked = False
+            for label in PW_CHANGE_LATER_LABELS:
+                try:
+                    b = page.get_by_text(label).first
+                    if b.is_visible(timeout=700):
+                        b.click(force=True, timeout=3000)
+                        logger.info(f"비밀번호 변경 모달 → '{label}' 클릭 (문구 폴백)")
+                        handled += 1
+                        clicked = True
+                        time.sleep(2)
+                        break
+                except Exception:
+                    pass
+            if clicked:
+                continue
+            logger.warning("CPHE103 모달 감지했으나 버튼 미발견 — dismiss_all_popups로 정리 시도")
+            dismiss_all_popups(page)
+            handled += 1
+            continue
+
+        break  # 처리할 팝업 없음
+
+    if handled:
+        logger.info(f"비밀번호 만료 관련 팝업 {handled}건 처리 완료")
+    return handled
+
+
 def resolve_ekape_credentials():
     """축산물원패스 계정정보 조회.
 
@@ -163,6 +244,8 @@ def resolve_ekape_credentials():
 def login_ekape(page, ekape_id, ekape_pw):
     """축산물원패스 로그인 (거래증명통합) - fastLogin.jsp 사용"""
     logger.info("축산물원패스 로그인 시작...")
+    # 비밀번호 90일 경과 안내가 네이티브 alert로 뜰 수 있어 자동 수락 핸들러를 등록한다.
+    page.on("dialog", auto_accept_dialog)
     # networkidle은 Nexacro의 keep-alive/백그라운드 요청 때문에 간헐적으로 60s 내 idle에
     # 도달하지 못해 goto 타임아웃이 났다(2026-05-30, 06-07 실패). 문서만 뜨면 충분하므로
     # domcontentloaded로 전환한다. 일시적 지연 대비 재시도는 main.py의 잡 단위(5분 간격)에서 처리.
@@ -218,33 +301,48 @@ def login_ekape(page, ekape_id, ekape_pw):
 
     time.sleep(10)
 
+    # 비밀번호 90일 경과 시: alert 수락 직후 CPHE103 모달이 뒤늦게 뜨므로 넉넉히 대기
+    handle_password_expiry_popups(page, first_wait_ms=5000)
+
+    logged_in = False
     for attempt in range(3):
         try:
             logout_btn = page.get_by_text("로그아웃")
             if logout_btn.is_visible(timeout=5000):
                 logger.info("로그인 성공!")
-                return True
+                logged_in = True
+                break
         except Exception:
             pass
 
         current_url = page.url
         if "index.html" in current_url and "fastLogin" not in current_url:
             logger.info(f"로그인 성공! (URL 확인)")
-            return True
+            logged_in = True
+            break
 
         try:
             id_input = page.locator(NEXACRO_ID_INPUT)
             if not id_input.is_visible(timeout=2000):
                 logger.info("로그인 성공! (로그인 폼 사라짐)")
-                return True
+                logged_in = True
+                break
         except Exception:
             pass
+
+        # 팝업이 늦게 떠서 로그인 확인을 가리는 경우 대비, 재시도 전에 한 번 더 처리
+        handle_password_expiry_popups(page)
 
         logger.info(f"로그인 확인 대기 중... ({attempt + 1}/3)")
         time.sleep(5)
 
-    if "fastLogin" not in page.url:
+    if not logged_in and "fastLogin" not in page.url:
         logger.info("로그인 성공으로 간주 (로그인 페이지 아님)")
+        logged_in = True
+
+    if logged_in:
+        # 성공 판정 이후에도 모달이 남아 있으면 메뉴 클릭을 막으므로 마지막으로 정리
+        handle_password_expiry_popups(page)
         return True
 
     logger.error("로그인 실패!")

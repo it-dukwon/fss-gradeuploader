@@ -28,6 +28,7 @@ from download_grades import (
     resolve_ekape_credentials,
     login_ekape,
     dismiss_all_popups,
+    auto_accept_dialog,
     KST,
     STATUS_OK,
     STATUS_NO_DATA,
@@ -448,7 +449,9 @@ def download_mainfarm_results(page, download_path, start_date, end_date):
     dismiss_all_popups(page)
     downloaded_files = []
 
-    page.on("dialog", lambda d: d.accept())  # 저장 확인창 자동 수락
+    # 저장 확인창 자동 수락. login_ekape가 같은 페이지에 이미 핸들러를 등록했을 수 있어
+    # 이중 accept에도 안전한 공용 핸들러를 쓴다.
+    page.on("dialog", auto_accept_dialog)
 
     # --- 1) 메인창에서 판정일자 범위로 조회 (행 클릭 전에!) ---
     if search_main_grid(page, start_date, end_date) != "ok":

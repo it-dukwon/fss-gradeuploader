@@ -36,6 +36,52 @@ STATUS_ERROR = "error"
 MAX_CAPTCHA_TRY = int(os.getenv("CAPTCHA_MAX_TRY", "4"))
 OCR_MODEL = os.getenv("CAPTCHA_OCR_MODEL", "claude-sonnet-4-6")
 
+# 대법원이 차단한 Container Apps egress IP (2026-09-07~, TCP 레벨 drop).
+# 이 IP로 나가면 전 사건이 60s 타임아웃으로 실패하므로 크롤 전에 걸러서 재실행시킨다.
+BLOCKED_EGRESS_IPS = {
+    ip.strip() for ip in
+    os.getenv("COURT_BLOCKED_EGRESS_IPS", "20.196.245.104,20.196.245.78").split(",")
+    if ip.strip()
+}
+PROBE_HOST = "ssgo.scourt.go.kr"
+
+
+# ===== egress 사전점검 =====
+
+def _egress_ip():
+    """현재 egress 공인 IP (best-effort, 실패 시 None)."""
+    import requests
+    try:
+        return requests.get("https://api.ipify.org", timeout=5).text.strip()
+    except Exception as e:
+        logger.warning(f"[court] egress IP 조회 실패: {e}")
+        return None
+
+
+def _probe_site(timeout=10):
+    """ssgo.scourt.go.kr:443 TCP 연결 가능 여부. 차단 IP는 SYN이 drop되어 timeout."""
+    import socket
+    try:
+        with socket.create_connection((PROBE_HOST, 443), timeout=timeout):
+            return True, None
+    except OSError as e:
+        return False, str(e) or type(e).__name__
+
+
+def check_egress():
+    """크롤 전 egress 점검.
+
+    Returns: (blocked: bool, ip: str|None, reason: str|None)
+      - ip가 차단목록에 있거나, 대법원 사이트에 TCP 연결이 안 되면 blocked.
+    """
+    ip = _egress_ip()
+    if ip in BLOCKED_EGRESS_IPS:
+        return True, ip, f"차단 egress IP {ip}"
+    ok, err = _probe_site()
+    if not ok:
+        return True, ip, f"{PROBE_HOST}:443 연결 실패 ({err}), egress IP {ip}"
+    return False, ip, None
+
 
 # ===== 자격증명/설정 로드 =====
 

@@ -39,6 +39,9 @@ KST = timezone(timedelta(hours=9))
 RETRY_MAX = int(os.getenv("RETRY_MAX", "2"))                       # 재시도 횟수 (기본 2 → 총 3회 시도)
 RETRY_INTERVAL_SEC = int(os.getenv("RETRY_INTERVAL_SEC", "300"))   # 재시도 간격 (기본 300s = 5분)
 
+# 사건검색 egress가 대법원에 차단된 경우의 종료 코드 (잡 replicaRetryLimit으로 재실행)
+EXIT_COURT_EGRESS_BLOCKED = 3
+
 
 def report_log(target_date, status, download_count, upload_count, error_message, started_at, finished_at):
     """fss-webapp /api/grade-upload-logs 에 실행 로그 전송.
@@ -167,24 +170,33 @@ def run_court_crawl():
     """대법원 나의사건검색 진행현황 수집 → 사건별 fss-webapp 전송.
 
     ekape 잡과 동일 실행/주기. 설정(COURT-CASES) 없으면 조용히 skip.
+    Returns: egress가 대법원에 차단된 상태면 False (호출자가 비정상 종료 → 잡 재시도), 그 외 True.
     """
     logger.info("=" * 60)
     logger.info("[Court] 대법원 나의사건검색 진행현황 수집")
     try:
-        from court_case_search import run_crawl, STATUS_CONFIG_MISSING
+        from court_case_search import run_crawl, check_egress, STATUS_CONFIG_MISSING
     except Exception as e:
         logger.warning(f"[court] 모듈 로드 실패 — skip: {e}")
-        return
+        return True
+
+    # 차단 IP로 나가면 전 사건 타임아웃(~7분) + error 스냅샷만 쌓이므로,
+    # 크롤/전송 없이 즉시 종료해 Container Apps 재시도(새 replica → 다른 egress IP 기대)에 맡긴다.
+    blocked, ip, reason = check_egress()
+    if blocked:
+        logger.error(f"[court] egress 차단 감지 — 수집 중단, 재실행 필요: {reason}")
+        return False
+    logger.info(f"[court] egress 점검 OK (IP {ip})")
 
     try:
         out = run_crawl()
     except Exception as e:
         logger.error(f"[court] 수집 중 예외: {e}")
-        return
+        return True
 
     if out["status"] == STATUS_CONFIG_MISSING:
         logger.info(f"[court] 미설정/설정오류 — skip: {out['error']}")
-        return
+        return True
 
     results = out.get("results", [])
     logger.info(f"[court] 수집 {len(results)}건 (overall={out['status']})")
@@ -193,6 +205,7 @@ def run_court_crawl():
         if report_court_progress(snap):
             sent += 1
     logger.info(f"[court] webapp 전송 {sent}/{len(results)}건 완료")
+    return True
 
 
 def _run_once(target_date):
@@ -426,9 +439,13 @@ def main():
     # 대법원 나의사건검색 진행현황 수집 (독립 실패 격리)
     if only in ("all", "court"):
         try:
-            run_court_crawl()
+            court_ok = run_court_crawl()
         except Exception as e:
             logger.error(f"[main] 사건검색 수집 중 예외 (swallow): {e}")
+            court_ok = True
+        if not court_ok:
+            # 비정상 종료 → Container Apps가 replicaRetryLimit 만큼 새 replica로 재실행
+            sys.exit(EXIT_COURT_EGRESS_BLOCKED)
 
 
 if __name__ == "__main__":

@@ -68,6 +68,12 @@ fss-gradeuploader/
 
 > 캡차 OCR은 LLM 호출 1회/시도. 사건 수 × 시도 횟수만큼 Anthropic 비용 발생.
 
+**egress IP 차단 대응 (재실행)**
+- 2026-09-07부터 대법원이 Container Apps egress IP 중 `20.196.245.104`, `20.196.245.78`을 TCP 레벨로 차단 → 이 IP로 나간 실행은 전 사건 타임아웃.
+- 수집 전에 `check_egress()`로 egress IP(api.ipify.org)가 차단목록(`COURT_BLOCKED_EGRESS_IPS`)에 있거나 `ssgo.scourt.go.kr:443` 연결이 안 되면 **수집/전송 없이 exit 3**.
+- 잡 `replicaRetryLimit`에 따라 새 replica로 재실행 → 다른 egress IP로 나가면 정상 수집. (IP 고정/NAT는 비용 때문에 미적용)
+- 재시도를 모두 소진하면 해당 회차는 스냅샷 없이 끝나고 잡 실행 상태가 `Failed`로 남는다.
+
 ### 설정 위치 (사건검색용)
 
 | 항목 | 권장 위치 | 이유 |

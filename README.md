@@ -12,15 +12,24 @@ Azure Data Lake Storage(ADLS)에 업로드하는 자동화 도구입니다.
 4. 각 행의 등급판정결과 엑셀 다운로드 (기계판정 제외)
 5. 다운로드된 엑셀 파일을 ADLS에 업로드
 6. 실행 결과 로그를 fss-webapp API로 전송
-7. **(자동 소급)** 실패 누적 날짜를 `state/failed_dates.json`에서 읽어 retry. 7일 경과분은 자동 포기.
-   > ⚠️ Container Apps Job은 컨테이너가 매 실행 초기화되어 `state/`가 보존되지 않으므로 **현재 자동 소급은 비활성(inert)** 상태다(크래시는 없음). 필요 시 Azure Files를 `/app/state`에 마운트하면 상태가 보존돼 자동 소급이 다시 활성화된다(과거 VM에선 디스크에 보존돼 동작했음).
+7. **(자동 소급)** 실패한 대상일을 ADLS 운영 컨테이너 `fss-crawler-ops`의 `state/failed_dates_<kind>.json`에 기록하고, 다음 실행 때 오래된 날짜부터 다시 처리. 14일(`FAILED_DATES_GIVE_UP_DAYS`)이 지나면 포기.
+   - Container Apps Job은 실행마다 파일시스템이 초기화되므로 상태를 로컬이 아닌 ADLS에 둔다(연결 문자열이 없으면 로컬 `./state`로 폴백).
+   - **오늘 대상일도 실패하면 소급을 생략**(사이트 장애 중 실패만 반복하며 실행 시간을 태우지 않도록). 소급 중 한 날짜라도 실패하면 거기서 멈추고 다음 실행으로 넘김.
+   - 실행 시간 예산 `JOB_BUDGET_SEC`(기본 2000초, replicaTimeout보다 작게) 안에서만 재시도 대기·소급을 수행.
 
-위 1~7은 **축평원(ekape) 잡**(`CRAWL_ONLY=ekape`) 흐름이다. **대법원 사건검색**은 별도 잡(`CRAWL_ONLY=court`)으로 분리되어 독립 스케줄로 돈다 (아래 별도 섹션).
+위 1~7은 **축평원 위탁(ekape) 잡**(`CRAWL_ONLY=ekape`) 흐름이다. **본장(mainfarm) 잡**(`CRAWL_ONLY=mainfarm`)도 메뉴(등급판정결과 → 돼지도체)와 업로드 컨테이너만 다르고 같은 흐름(재시도·로그 보고·소급)으로 돈다. **대법원 사건검색**은 별도 잡(`CRAWL_ONLY=court`)으로 분리되어 독립 스케줄로 돈다 (아래 별도 섹션).
+
+### 메뉴 이동 실패 대응 (모달 가로채기)
+
+2026-12-04~10 로그인 직후 정체불명 Nexacro 모달(`nexamodaloverlay`)이 상단메뉴 클릭을 가로채 매 실행 `nav_failed`가 났다(본장은 force 클릭이라 클릭이 오버레이에 먹히고 `no_data`로 잘못 보고됨). 현재 동작:
+- 메뉴 클릭 전 떠 있는 모달 내용을 로그에 남기고, 모달 안의 `오늘 하루 보지 않기`/`닫기`/`확인` 등을 눌러 정리한 뒤 클릭. 실패하면 3회까지 재시도(마지막은 force).
+- 최종 실패 시 **스크린샷(.png)과 모달/화면 텍스트(.json)를 `fss-crawler-ops/diagnostics/`에 저장**하고, 모달 문구와 경로를 `grade_upload_logs.error_message`에 실음.
+- 본장은 조회 폼/그리드를 못 찾으면 `search_failed`(실패)로 보고 — 실제 0건(`no_data`)과 구분.
 
 ### 재시도 동작 (2단계)
 
 - **잡 단위 재시도**: 다운로드/업로드가 일시적 실패(타임아웃·메뉴이동·조회·업로드 오류)면 **5분 간격으로 최대 2회 재시도**(총 3회 시도). `no_data`(0건)·`partial`(일부 업로드)·`config_missing`(계정 누락)은 재시도하지 않음. 간격/횟수는 `.env`의 `RETRY_INTERVAL_SEC`/`RETRY_MAX`로 조정.
-- **일 단위 소급**: 그래도 실패하면 다음날 자동 재시도(위 7번, 최대 7일).
+- **일 단위 소급**: 그래도 실패하면 다음 실행 때 자동 재시도(위 7번, 최대 14일).
 - **로그 표기**: webapp 로그의 `error_message`에 시도 정보를 함께 보냄. 성공이어도 중간 실패가 있었으면 `(참고) N회 시도 중 M회 실패 후 성공...`으로 남고, 최종 실패는 `[N회 시도 모두 실패] ...`로 기록됨. **성공/실패 판정은 `status` 필드 기준** (error_message 존재 여부로 판단 금지).
 
 > 로그인 페이지 진입은 `domcontentloaded` 기준으로 대기함. (과거 `networkidle`은 Nexacro 백그라운드 통신 때문에 간헐적으로 60초 내 idle에 도달 못 해 타임아웃 발생 → 2026-05-30/06-07 실패. 폐기.)
@@ -28,8 +37,9 @@ Azure Data Lake Storage(ADLS)에 업로드하는 자동화 도구입니다.
 ## 실행 환경
 
 - **운영**: Azure Container Apps Jobs (Consumption, Korea Central) — 환경 `cae-fss-crawler`
-- **잡 2개** (이미지 1개 `fsswebappacr/fss-crawler:latest`를 `CRAWL_ONLY`로 분기):
-  - `fss-crawler-ekape` — 축평원 등급 다운로드/업로드. cron `0 10,14,23 * * *` (KST 19·23·08)
+- **잡 3개** (이미지 1개 `fsswebappacr/fss-crawler:latest`를 `CRAWL_ONLY`로 분기):
+  - `fss-crawler-ekape` — 축평원 위탁(돼지도체위임현황) 다운로드 → `xls-uploader`. cron `0 10,14,23 * * *` (KST 19·23·08), replicaTimeout 2400
+  - `fss-crawler-mainfarm` — 축평원 본장(돼지도체) 다운로드 → `mainfarm-uploader`. cron `0 10,14,23 * * *`, replicaTimeout 3000, `JOB_BUDGET_SEC=2600`. 로그는 `grade_upload_logs.job_name=fss-gradeuploader-mainfarm`
   - `fss-crawler-court` — 대법원 사건 진행현황 수집. cron `0 4,9,23 * * *` (KST 13·18·08)
 - **인증**: 사용자 할당 identity `id-fss-crawler` (KV `Key Vault Secrets User`, ACR `AcrPull`). 코드의 `DefaultAzureCredential`이 `AZURE_CLIENT_ID`로 이 identity를 사용.
 - **시크릿**: Key Vault 참조(`keyvaultref`)로 env에 주입 — 잡 정의에 평문 없음.
@@ -46,11 +56,13 @@ fss-gradeuploader/
 ├── download_grades.py     # 축산물원패스 다운로드 로직 (KST 컷오프 기반 대상일 산정)
 ├── upload_grades.py       # ADLS 업로드 로직
 ├── court_case_search.py   # 대법원 나의사건검색 진행현황 수집 (캡차 OCR)
-├── failed_dates.py        # 실패 날짜 추적 (record/clear/pending_for_retry)
+├── download_mainfarm.py   # 본장(돼지도체) 다운로드 로직 (18시 컷오프, 범위 백필)
+├── failed_dates.py        # 실패 날짜 추적 (kind별 record/clear/pending_for_retry)
+├── ops_storage.py         # 운영 저장소(ADLS fss-crawler-ops): 실패일 상태 + 진단 스크린샷
 ├── .env                   # 환경변수 (로그인 정보, ADLS, API 설정)
 ├── requirements.txt       # Python 패키지 목록
 ├── downloads/             # 다운로드된 엑셀 파일 (날짜별)
-├── state/                 # 런타임 상태 (failed_dates.json — 자동 생성, gitignore)
+├── state/                 # (로컬 전용) ops_storage 폴백 — 운영은 ADLS fss-crawler-ops
 └── logs/                  # 실행 로그
 ```
 
@@ -189,6 +201,18 @@ az containerapp job start -n fss-crawler-court -g rg_dukwon   # 사건검색
 ```
 webapp 등에서 REST로 트리거: `POST .../Microsoft.App/jobs/{잡이름}/start?api-version=2024-03-01` (ARM 토큰 + 권한 `Container Apps Jobs Operator`).
 특정 날짜 백필은 start 본문의 템플릿 오버라이드로 `TARGET_DATE` env를 덮어쓰면 된다(그 날짜 1회만, 자동 소급 스킵).
+본장은 `MAINFARM_START_DATE`/`MAINFARM_END_DATE`로 범위 백필 가능(1회 조회, 실패일 추적 안 함).
+
+> ⚠️ CLI `--env-vars` 오버라이드는 컨테이너 env를 통째로 교체하므로 기존 env(시크릿 `secretref:` 포함)를 모두 다시 넘긴다. 예:
+> ```bash
+> az containerapp job start -n fss-crawler-ekape -g rg_dukwon --container-name fss-crawler-ekape \
+>   --image fsswebappacr-htfqb7h3b0gubtgu.azurecr.io/fss-crawler:latest --cpu 1.0 --memory 2Gi \
+>   --env-vars CI=true CRAWL_ONLY=ekape KEY_VAULT_URL=https://key-for-fssgradeuploader.vault.azure.net/ \
+>     AZURE_CLIENT_ID=<clientId> FSS_WEBAPP_API_URL=https://fss.dukwonfarm.com AZURE_STORAGE_CONTAINER=xls-uploader \
+>     AZURE_STORAGE_CONNECTION_STRING=secretref:adls-conn FSS_WEBAPP_API_KEY=secretref:webapp-key \
+>     FSSWEBAPP_ALERTS_URL=https://fss.dukwonfarm.com/api/alerts/fire FSSWEBAPP_ALERTS_KEY=secretref:alerts-key \
+>     TARGET_DATE=2026-12-04
+> ```
 
 ### 스케줄(cron) 확인/수정
 
@@ -207,23 +231,24 @@ REST는 PATCH `.../jobs/{이름}` — `Microsoft.App/jobs/write`(=`Container App
 
 | Key Vault 시크릿 | 주입 env | 사용 잡 |
 |---|---|---|
-| `AZURE-STORAGE-CONNECTION-STRING` | `AZURE_STORAGE_CONNECTION_STRING` | ekape |
-| `FSS-WEBAPP-API-KEY` | `FSS_WEBAPP_API_KEY` | ekape, court |
-| `FSSWEBAPP-ALERTS-KEY` | `FSSWEBAPP_ALERTS_KEY` | ekape |
-| `EKAPE-ID` / `EKAPE-PW` | (코드가 KV 직접 read) | ekape |
+| `AZURE-STORAGE-CONNECTION-STRING` | `AZURE_STORAGE_CONNECTION_STRING` | ekape, mainfarm |
+| `FSS-WEBAPP-API-KEY` | `FSS_WEBAPP_API_KEY` | ekape, mainfarm, court |
+| `FSSWEBAPP-ALERTS-KEY` | `FSSWEBAPP_ALERTS_KEY` | ekape, mainfarm |
+| `EKAPE-ID` / `EKAPE-PW` | (코드가 KV 직접 read) | ekape, mainfarm |
 | `COURT-CASES` / `ANTHROPIC-API-KEY` | (코드가 KV 직접 read) | court |
 
 KV 시크릿 추가/변경은 `Key Vault Secrets Officer` 권한 필요(포털 또는 `az keyvault secret set`).
 
 ## 실행 확인 (로그)
 
-stdout은 Log Analytics(`ContainerAppConsoleLogs`)로 수집된다:
+stdout은 Log Analytics 워크스페이스 **`workspace-rgdukwonOOn9`**(customerId `a8259b62-bf87-48f5-9b5e-08a5998d0ef7`, 환경 `cae-fss-crawler`에 연결된 것)의 `ContainerAppConsoleLogs_CL` 테이블로 수집된다. (같은 RG의 `workspace-rgdukwon9TDH`는 이 환경과 무관)
 ```bash
-WS=$(az monitor log-analytics workspace list \
-  --query "[?name=='workspace-rgdukwon9TDH'].customerId" -o tsv)
+WS=$(az containerapp env show -n cae-fss-crawler -g rg_dukwon \
+  --query "properties.appLogsConfiguration.logAnalyticsConfiguration.customerId" -o tsv)
 az monitor log-analytics query --workspace $WS --analytics-query \
-  "ContainerAppConsoleLogs | where TimeGenerated > ago(1h) | where ContainerGroupName startswith 'fss-crawler' | project TimeGenerated, ContainerGroupName, Log | sort by TimeGenerated asc"
+  "ContainerAppConsoleLogs_CL | where TimeGenerated > ago(1h) | where ContainerGroupName_s startswith 'fss-crawler' | project TimeGenerated, ContainerGroupName_s, Log_s | sort by TimeGenerated asc"
 ```
+> Windows에서 `az ... query`는 한글이 cp949로 깨진다(컨테이너 로그 자체는 UTF-8로 정상). 한글 로그는 `tools/la-query.ps1 -Workspace a8259b62-bf87-48f5-9b5e-08a5998d0ef7 -Query "<KQL>" -OutFile out.txt`로 받아 볼 것.
 실행 이력/상태:
 ```bash
 az containerapp job execution list -n fss-crawler-ekape -g rg_dukwon -o table

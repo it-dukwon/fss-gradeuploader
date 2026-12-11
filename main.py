@@ -3,7 +3,10 @@ FSS Grade Uploader - Main orchestrator
 1. Download grade results from ekape.or.kr
 2. Upload Excel files directly to ADLS
 3. Report execution log to fss-webapp API
-4. (자동) 실패 누적 날짜를 state/failed_dates.json에서 읽어 소급 재시도
+4. (자동) 실패한 대상일을 ADLS 운영 컨테이너(state/failed_dates_<kind>.json)에 남겨 다음 실행 때 소급 재시도
+
+크롤러 종류(kind): ekape(돼지도체위임현황=위탁) / mainfarm(돼지도체=본장). 둘 다 같은 흐름
+(다운로드 → 업로드 → grade_upload_logs 보고 → 실패 시 알림·실패일 기록)으로 처리한다.
 """
 
 import os
@@ -31,6 +34,8 @@ logging.basicConfig(
     ],
 )
 logger = logging.getLogger(__name__)
+# azure SDK 의 HTTP 요청/응답 로그(INFO)가 실행 로그를 덮어 핵심 로그가 묻힌다 → WARNING 이상만
+logging.getLogger("azure").setLevel(logging.WARNING)
 
 KST = timezone(timedelta(hours=9))
 
@@ -39,11 +44,29 @@ KST = timezone(timedelta(hours=9))
 RETRY_MAX = int(os.getenv("RETRY_MAX", "2"))                       # 재시도 횟수 (기본 2 → 총 3회 시도)
 RETRY_INTERVAL_SEC = int(os.getenv("RETRY_INTERVAL_SEC", "300"))   # 재시도 간격 (기본 300s = 5분)
 
+# 잡 실행 시간 예산(초). Container Apps replicaTimeout(ekape 2400 / mainfarm 3000)보다 작게 둔다.
+# 재시도 대기·소급은 남은 예산 안에서만 수행 → 장애 중 소급이 쌓여 잡이 타임아웃으로 죽는 것 방지.
+JOB_BUDGET_SEC = int(os.getenv("JOB_BUDGET_SEC", "2000"))
+# 소급 1일을 새로 시작하는 데 필요한 최소 잔여 예산(초)
+BACKFILL_MIN_REMAINING_SEC = int(os.getenv("BACKFILL_MIN_REMAINING_SEC", "600"))
+_JOB_STARTED = time.monotonic()
+
+# 크롤러 종류별 보고 이름. job_name → grade_upload_logs.job_name, alert_job_name → 알림 payload.
+CRAWLERS = {
+    "ekape": {"job_name": "fss-gradeuploader", "alert_job_name": "ekape-daily-crawl"},
+    "mainfarm": {"job_name": "fss-gradeuploader-mainfarm", "alert_job_name": "mainfarm-daily-crawl"},
+}
+
+
+def _remaining_sec():
+    return JOB_BUDGET_SEC - (time.monotonic() - _JOB_STARTED)
+
+
 # 사건검색 egress가 대법원에 차단된 경우의 종료 코드 (잡 replicaRetryLimit으로 재실행)
 EXIT_COURT_EGRESS_BLOCKED = 3
 
 
-def report_log(target_date, status, download_count, upload_count, error_message, started_at, finished_at):
+def report_log(job_name, target_date, status, download_count, upload_count, error_message, started_at, finished_at):
     """fss-webapp /api/grade-upload-logs 에 실행 로그 전송.
 
     재시도/간헐실패 정보는 별도 컬럼 없이 error_message에 실어 보낸다 (성공이어도 채울 수 있음).
@@ -57,7 +80,7 @@ def report_log(target_date, status, download_count, upload_count, error_message,
     headers = {"x-api-key": api_key} if api_key else {}
 
     payload = {
-        "job_name": "fss-gradeuploader",
+        "job_name": job_name,
         "target_date": target_date,
         "status": status,
         "download_count": download_count,
@@ -80,7 +103,7 @@ def report_log(target_date, status, download_count, upload_count, error_message,
         logger.warning(f"[logs] 네트워크 오류 (swallow): {e}")
 
 
-def notify_failure(target_date, error_message, started_at, finished_at, download_count, upload_count):
+def notify_failure(alert_job_name, target_date, error_message, started_at, finished_at, download_count, upload_count):
     """status=fail 시 fss-webapp /api/alerts/fire 호출 → 메일/디바운스는 webapp 책임.
 
     호출 실패는 swallow (메인 잡 영향 없음).
@@ -99,7 +122,7 @@ def notify_failure(target_date, error_message, started_at, finished_at, download
         "source": "fss-gradeuploader",
         "occurred_at": datetime.now(timezone.utc).isoformat(),
         "payload": {
-            "job_name": "ekape-daily-crawl",
+            "job_name": alert_job_name,
             "target_date": target_date,
             "error_message": (str(error_message)[:500] if error_message else ""),
             "started_at": started_at.isoformat(),
@@ -208,7 +231,16 @@ def run_court_crawl():
     return True
 
 
-def _run_once(target_date):
+def _download(kind):
+    """kind 별 다운로더 실행. 대상일은 os.environ['TARGET_DATE'](또는 mainfarm 범위 env)로 전달된다."""
+    if kind == "mainfarm":
+        from download_mainfarm import run_mainfarm_download
+        return run_mainfarm_download()
+    from download_grades import run_download
+    return run_download()
+
+
+def _run_once(kind, target_date):
     """단일 target_date에 대해 다운로드+업로드를 1회 시도.
 
     보고/알람/상태파일 갱신은 하지 않는다 (호출자가 최종 결과로 1번만 처리).
@@ -224,13 +256,13 @@ def _run_once(target_date):
     retryable = False
 
     # Step 1: Download grade results from ekape
-    logger.info("[Step 1] 축산물원패스 등급판정결과 다운로드")
+    logger.info(f"[Step 1] 축산물원패스 등급판정결과 다운로드 ({kind})")
     downloaded_files = []
     download_status = None
     download_error = None
     try:
-        from download_grades import run_download, STATUS_OK, STATUS_NO_DATA, STATUS_CONFIG_MISSING
-        result = run_download()
+        from download_grades import STATUS_OK, STATUS_NO_DATA, STATUS_CONFIG_MISSING
+        result = _download(kind)
         downloaded_files = result["files"]
         download_status = result["status"]
         download_error = result["error"]
@@ -281,6 +313,10 @@ def _run_once(target_date):
             # 일부만 업로드 — 재실행 시 중복 업로드 위험이 있어 재시도하지 않고 partial로 종료
             status = "partial"
             error_message = f"다운로드 {download_count}건 중 {upload_count}건만 업로드 성공"
+        elif download_error:
+            # 다운로드 단계에서 일부 행만 받은 경우(mainfarm) — 중복 위험으로 재시도 없이 partial
+            status = "partial"
+            error_message = download_error
     else:
         logger.warning("ADLS 업로드된 파일이 없습니다.")
         status = "fail"
@@ -292,19 +328,22 @@ def _run_once(target_date):
             "error_message": error_message, "retryable": retryable}
 
 
-def process_target_date(target_date):
+def process_target_date(kind, target_date, track_failure=True, extra_note=None):
     """단일 target_date 처리: 5분 간격 재시도 + webapp 보고 + 상태파일 갱신.
 
-    - _run_once()를 최대 (RETRY_MAX+1)회 시도 (transient 실패에 한해 RETRY_INTERVAL_SEC 간격).
+    - _run_once()를 최대 (RETRY_MAX+1)회 시도 (transient 실패에 한해 RETRY_INTERVAL_SEC 간격,
+      남은 실행 예산이 부족하면 재시도 중단).
     - 보고/알람/상태기록은 최종 결과로 1번만 수행 (재시도마다 메일 폭주 방지).
     - 성공이어도 failed_attempts>0이면 참고값으로 webapp에 함께 전송.
+    - track_failure=False 면 실패일 기록/해제를 하지 않는다 (mainfarm 범위 백필 등).
     """
+    cfg = CRAWLERS[kind]
     os.environ["TARGET_DATE"] = target_date
 
     started_at = datetime.now(KST)
 
     logger.info("=" * 60)
-    logger.info(f"FSS Grade Uploader 실행 (target_date={target_date})")
+    logger.info(f"FSS Grade Uploader 실행 (kind={kind}, target_date={target_date})")
     logger.info("=" * 60)
 
     attempts = 0
@@ -313,8 +352,8 @@ def process_target_date(target_date):
     result = None
     for i in range(RETRY_MAX + 1):
         attempts += 1
-        logger.info(f"[시도 {attempts}/{RETRY_MAX + 1}] target_date={target_date}")
-        result = _run_once(target_date)
+        logger.info(f"[시도 {attempts}/{RETRY_MAX + 1}] kind={kind} target_date={target_date}")
+        result = _run_once(kind, target_date)
 
         if result["status"] != "fail":
             break  # success / partial → 종료
@@ -325,6 +364,10 @@ def process_target_date(target_date):
             logger.info("재시도 불가 유형(예: 계정정보 누락) — 재시도 생략")
             break
         if i < RETRY_MAX:
+            # 대기 후 한 번 더 돌 시간(대략 대기 + 5분)이 없으면 잡 타임아웃 전에 결과를 보고하고 끝낸다
+            if _remaining_sec() < RETRY_INTERVAL_SEC + 300:
+                logger.warning(f"실행 예산 부족(잔여 {int(_remaining_sec())}s) — 재시도 중단: {last_fail_error}")
+                break
             logger.warning(
                 f"실패(retryable): {last_fail_error} "
                 f"→ {RETRY_INTERVAL_SEC}초({RETRY_INTERVAL_SEC // 60}분) 후 재시도"
@@ -345,14 +388,19 @@ def process_target_date(target_date):
         note = f"(참고) {attempts}회 시도 중 {failed_attempts}회 실패 후 성공. 마지막 실패: {last_fail_error}"
         error_message = f"{note} / {error_message}" if error_message else note
         logger.info(f"[요약] {note}")
+    if extra_note:
+        error_message = f"{extra_note} / {error_message}" if error_message else extra_note
 
     finished_at = datetime.now(KST)
-    report_log(target_date, status, download_count, upload_count, error_message, started_at, finished_at)
+    report_log(cfg["job_name"], target_date, status, download_count, upload_count,
+               error_message, started_at, finished_at)
     if status == "fail":
-        notify_failure(target_date, error_message, started_at, finished_at, download_count, upload_count)
-        failed_dates.record(target_date, error_message)
-    else:
-        failed_dates.clear(target_date)
+        notify_failure(cfg["alert_job_name"], target_date, error_message, started_at, finished_at,
+                       download_count, upload_count)
+        if track_failure:
+            failed_dates.record(kind, target_date, error_message)
+    elif track_failure:
+        failed_dates.clear(kind, target_date)
 
     return status
 
@@ -370,32 +418,58 @@ def _resolve_crawl_only():
     return val if val in ("ekape", "court", "mainfarm") else "all"
 
 
-def run_ekape(is_manual_run):
-    """축평원 등급 다운로드/업로드 + 실패 소급 백필.
-
-    is_manual_run(TARGET_DATE 수동지정)이면 해당 날짜만 처리하고 자동 백필은 스킵.
-    """
+def _today_target(kind):
+    """kind 별 평상 대상일 (컷오프: ekape 12시 / mainfarm 18시, 이전=어제·이후=오늘)."""
+    if kind == "mainfarm":
+        from download_mainfarm import resolve_date_range
+        return resolve_date_range()[1]
     from download_grades import get_target_date_str
-    today_target = get_target_date_str()
+    return get_target_date_str()
 
-    process_target_date(today_target)
+
+def run_crawler(kind, is_manual_run):
+    """등급 다운로드/업로드 + 실패 소급 백필 (kind = ekape | mainfarm).
+
+    - is_manual_run(TARGET_DATE 등 수동지정)이면 해당 날짜만 처리하고 자동 백필은 스킵.
+    - 오늘 대상일이 실패하면 사이트 장애(로그인/메뉴 모달 등)일 가능성이 커서 소급도 실패할 것이므로
+      소급을 생략한다 — 실패만 반복하며 실행 예산을 태우지 않도록. 회복 후 첫 성공 실행에서 소급된다.
+    - 소급은 오래된 날짜부터, 남은 실행 예산 안에서만. 한 날짜라도 실패하면 거기서 멈춘다.
+    """
+    # mainfarm 범위 백필(MAINFARM_START_DATE~END_DATE): 1회 처리, 실패일 추적 없음
+    s = os.getenv("MAINFARM_START_DATE", "").strip()
+    e = os.getenv("MAINFARM_END_DATE", "").strip()
+    if kind == "mainfarm" and s and e:
+        process_target_date(kind, e, track_failure=False, extra_note=f"(범위 백필 {s}~{e})")
+        return
+
+    today_target = _today_target(kind)
+    today_status = process_target_date(kind, today_target)
 
     if is_manual_run:
-        logger.info("[main] TARGET_DATE 수동 지정 — 자동 백필 스킵")
+        logger.info(f"[main:{kind}] 대상일 수동 지정 — 자동 백필 스킵")
         return
 
-    pending = failed_dates.pending_for_retry(today_target)
+    pending = failed_dates.pending_for_retry(kind, today_target)
     if not pending:
-        logger.info("[main] 소급 재시도 대상 없음")
+        logger.info(f"[main:{kind}] 소급 재시도 대상 없음")
+        return
+    if today_status == "fail":
+        logger.warning(f"[main:{kind}] 오늘 대상일도 실패 — 소급 생략 (대기 {len(pending)}일: {pending})")
         return
 
-    logger.info(f"[main] 소급 재시도 대상 {len(pending)}일: {pending}")
+    logger.info(f"[main:{kind}] 소급 재시도 대상 {len(pending)}일: {pending}")
     for d in pending:
+        if _remaining_sec() < BACKFILL_MIN_REMAINING_SEC:
+            logger.warning(f"[main:{kind}] 실행 예산 부족(잔여 {int(_remaining_sec())}s) — 나머지 소급은 다음 실행으로")
+            break
         try:
-            process_target_date(d)
-        except Exception as e:
-            # 한 날짜 실패가 다음 날짜를 막지 않도록 swallow
-            logger.error(f"[main] 백필 처리 중 예외 ({d}): {e}")
+            st = process_target_date(kind, d)
+        except Exception as ex:
+            logger.error(f"[main:{kind}] 백필 처리 중 예외 ({d}): {ex}")
+            st = "fail"
+        if st == "fail":
+            logger.warning(f"[main:{kind}] 소급 {d} 실패 — 나머지 소급은 다음 실행으로")
+            break
 
     os.environ.pop("TARGET_DATE", None)
 
@@ -405,7 +479,8 @@ def main():
     print("[main] 컨테이너 진입 — main() 시작", flush=True)
 
     # .env 로드 전에 외부 주입 여부 먼저 캡처 (수동 백필 판별 — .env의 TARGET_DATE는 무시)
-    is_manual_run = bool(os.environ.get("TARGET_DATE", "").strip())
+    is_manual_run = any(os.environ.get(k, "").strip()
+                        for k in ("TARGET_DATE", "MAINFARM_START_DATE", "MAINFARM_END_DATE"))
 
     from dotenv import load_dotenv
     load_dotenv()
@@ -415,26 +490,18 @@ def main():
 
     # 돼지도체(본장=덕원농장) 다운로드 — 독립 잡(download-only). ekape/court 와 배타적으로 실행.
     # 양식이 위임현황과 달라 엑셀 처리는 webapp 책임(요건: WEBAPP_mainfarm_excel_요건.md).
+    # 업로드는 잡 env AZURE_STORAGE_CONTAINER=mainfarm-uploader 로 분리(위임현황 xls-uploader 와 양식이 다름).
+    # 결과는 grade_upload_logs(job_name=fss-gradeuploader-mainfarm)에 보고 → 실패 시 webapp 알림 대상.
     if only == "mainfarm":
         try:
-            from download_mainfarm import run_mainfarm_download
-            out = run_mainfarm_download()
-            files = out.get("files", [])
-            logger.info(f"[mainfarm] 다운로드 status={out['status']} files={len(files)} "
-                        f"기간={out.get('start')}~{out.get('end')}")
-            if files:
-                # mainfarm 전용 컨테이너로 업로드 (잡 env AZURE_STORAGE_CONTAINER=mainfarm-uploader).
-                # prod xls-uploader(위임현황 양식)와 반드시 분리 — 양식이 다르므로.
-                from upload_grades import run_upload
-                results = run_upload(files)
-                logger.info(f"[mainfarm] ADLS 업로드 {len(results)}/{len(files)}건")
+            run_crawler("mainfarm", is_manual_run)
         except Exception as e:
             logger.error(f"[main] 돼지도체(본장) 처리 중 예외 (swallow): {e}")
         return
 
     # 축평원 등급 다운로드/업로드 (+ 소급 백필)
     if only in ("all", "ekape"):
-        run_ekape(is_manual_run)
+        run_crawler("ekape", is_manual_run)
 
     # 대법원 나의사건검색 진행현황 수집 (독립 실패 격리)
     if only in ("all", "court"):

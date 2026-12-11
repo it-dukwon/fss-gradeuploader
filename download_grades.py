@@ -83,10 +83,146 @@ def ensure_download_dir():
     return str(download_path.resolve())
 
 
+# Nexacro 모달 DOM 구조 (2026-12-11 CPHE103 로 실측):
+#   div#nexacontainer.nexamodaloverlay (z-index 1000002, 전체화면)   ← 오버레이가 '부모'
+#     └ div#mainframe.VFrameSet.frameTop.CPHE103.ChildFrame (z auto)  ← 모달 창은 그 '자식'
+# 따라서 모달 창 = 보이는 .nexamodaloverlay 의 보이는 자식들.
+# ※ 오버레이를 CSS 로 숨기면 모달 창도 같이 안 보이게 될 뿐 Nexacro 모달 상태는 그대로다 → 버튼을 실제로 눌러야 닫힌다.
+_JS_MODAL_FRAMES = r"""
+  const vis = el => { const s = getComputedStyle(el); const r = el.getBoundingClientRect();
+    return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 0 && r.height > 0; };
+  const frames = [...document.querySelectorAll('.nexamodaloverlay')].filter(vis)
+    .flatMap(ov => [...ov.children].filter(vis));
+"""
+
+# 열린 Nexacro 모달 목록 (진단용)
+_JS_DESCRIBE_MODALS = r"""() => {""" + _JS_MODAL_FRAMES + r"""
+  return frames.slice(0, 5).map(el => ({
+    id: el.id,
+    text: (el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 400),
+  }));
+}"""
+
+# 모달 안에서만 누르는 버튼 문구 (우선순위 순: '오늘 하루 보지 않기' 체크 → 닫기/확인)
+MODAL_BUTTON_LABELS = (
+    "오늘 하루 보지 않기", "오늘하루 보지않기", "오늘 하루 열지 않기", "하루 동안 보지 않기",
+    "다음에 변경하기", "닫기", "확인", "X", "×",
+)
+
+# 모달 폼 내부에서 문구가 정확히 일치하는 요소의 id 를 찾는다 (라벨 우선순위 순).
+_JS_MODAL_BUTTON_IDS = r"""(labels) => {""" + _JS_MODAL_FRAMES + r"""
+  const ids = [];
+  for (const label of labels) {
+    for (const m of frames) {
+      for (const el of m.querySelectorAll('[id]')) {
+        if (vis(el) && (el.innerText || '').trim() === label && !ids.includes(el.id)) { ids.push(el.id); break; }
+      }
+    }
+  }
+  return ids;
+}"""
+
+
+def describe_modals(page):
+    """현재 떠 있는 Nexacro 모달 [{id, text}] (없으면 []). 실패해도 []."""
+    try:
+        return page.evaluate(_JS_DESCRIBE_MODALS) or []
+    except Exception as e:
+        logger.warning(f"모달 조회 실패: {str(e)[:120]}")
+        return []
+
+
+def _click_modal_buttons(page):
+    """떠 있는 모달 안의 닫기/확인류 버튼을 실제 마우스 클릭으로 누른다. 누른 수 반환."""
+    try:
+        ids = page.evaluate(_JS_MODAL_BUTTON_IDS, list(MODAL_BUTTON_LABELS)) or []
+    except Exception:
+        return 0
+    clicked = 0
+    for el_id in ids:
+        try:
+            el = page.locator(f'[id="{el_id}"]').first
+            label = (el.inner_text(timeout=1000) or "").strip()
+            el.click(force=True, timeout=2000)
+            logger.info(f"  모달 버튼 클릭: '{label}' ({el_id})")
+            clicked += 1
+            time.sleep(1)
+        except Exception:
+            pass
+    return clicked
+
+
+def _short_error(e):
+    """Playwright 예외 메시지에서 핵심(첫 줄 + 가로채는 요소 줄)만 추린다."""
+    lines = [ln.strip() for ln in str(e).splitlines() if ln.strip()]
+    if not lines:
+        return repr(e)
+    picked = [lines[0]] + [ln for ln in lines[1:] if "intercepts pointer events" in ln][-1:]
+    return " | ".join(picked)[:300]
+
+
+def capture_diagnostics(page, tag):
+    """실패 시점 스크린샷 + 모달/화면 텍스트를 운영 저장소(ADLS)에 남기고 요약 문자열을 반환.
+
+    컨테이너 로컬 파일은 실행 종료와 함께 사라지므로 반드시 ops_storage 로 올린다.
+    """
+    import json
+    import ops_storage
+
+    ts = datetime.now(KST).strftime("%Y%m%d_%H%M%S")
+    base = f"diagnostics/{ts}_{tag}"
+    modals = describe_modals(page)
+    logger.error(f"[diag] {tag} — 열린 모달 {len(modals)}개: {modals}")
+
+    shot = None
+    try:
+        shot = ops_storage.write_bytes(base + ".png", page.screenshot())
+    except Exception as e:
+        logger.warning(f"[diag] 스크린샷 실패: {str(e)[:120]}")
+    try:
+        body = page.evaluate("() => document.body ? document.body.innerText : ''") or ""
+    except Exception:
+        body = ""
+    info = {"tag": tag, "url": page.url, "modals": modals, "body_text": body[:20000]}
+    ops_storage.write_bytes(base + ".json", json.dumps(info, ensure_ascii=False, indent=2).encode("utf-8"))
+    logger.error(f"[diag] 저장: {shot or '(스크린샷 없음)'} / {base}.json")
+
+    modal_text = "; ".join(m.get("text", "")[:120] for m in modals) or "없음"
+    return f"모달: {modal_text} / 진단: {base}.*"
+
+
+def click_with_recovery(page, get_locator, name, attempts=3, timeout_ms=10000):
+    """모달에 막혀도 견디는 클릭.
+
+    매 시도 전 모달을 기록·정리하고, 짧은 타임아웃으로 일반 클릭(가로채기 감지)한다.
+    마지막 시도는 force 클릭. 모두 실패하면 진단(스크린샷/모달 텍스트)을 남긴다.
+    Returns: (ok, detail) — 실패 시 detail 에 원인/모달 문구/진단 경로.
+    """
+    last_err = None
+    for i in range(attempts):
+        modals = describe_modals(page)
+        if modals:
+            logger.warning(f"[{name}] 클릭 전 모달 감지 ({i + 1}/{attempts}): {modals}")
+        dismiss_all_popups(page)
+        force = (i == attempts - 1)
+        try:
+            get_locator().click(timeout=timeout_ms, force=force)
+            logger.info(f"[{name}] 클릭 성공 ({i + 1}/{attempts}{', force' if force else ''})")
+            return True, None
+        except Exception as e:
+            last_err = _short_error(e)
+            logger.warning(f"[{name}] 클릭 실패 ({i + 1}/{attempts}): {last_err}")
+            time.sleep(2)
+    detail = capture_diagnostics(page, name)
+    return False, f"{name} 클릭 실패: {last_err} / {detail}"
+
+
 def dismiss_all_popups(page):
     """Nexacro 팝업/모달을 닫기 (DOM 삭제 없이 안전하게)"""
     logger.info("팝업 닫기 시도 중...")
     for attempt in range(3):
+        # 모달 안의 닫기/확인/오늘 하루 보지 않기 등을 먼저 실제 클릭으로 처리
+        _click_modal_buttons(page)
         try:
             close_btns = page.get_by_text("닫기").all()
             for btn in close_btns:
@@ -350,29 +486,30 @@ def login_ekape(page, ekape_id, ekape_pw):
 
 
 def navigate_to_pig_delegation(page):
-    """돼지도체위임현황 메뉴로 이동"""
+    """돼지도체위임현황 메뉴로 이동.
+
+    2026-12-04~10: 로그인 직후 정체불명 Nexacro 모달이 상단메뉴 클릭을 가로채 매 실행 nav_failed.
+    → 클릭 전 모달 기록/정리 + 재시도, 최종 실패 시 스크린샷·모달 텍스트를 ADLS 에 남긴다.
+    Returns: (ok, detail)
+    """
     logger.info("돼지도체위임현황 메뉴로 이동 중...")
 
-    try:
-        menu = page.get_by_text("등급판정결과", exact=True).first
-        menu.click()
-        time.sleep(2)
-        logger.info("등급판정결과 메뉴 클릭")
-    except Exception as e:
-        logger.error(f"등급판정결과 메뉴 클릭 실패: {e}")
-        return False
+    ok, detail = click_with_recovery(
+        page, lambda: page.get_by_text("등급판정결과", exact=True).first, "menu_등급판정결과")
+    if not ok:
+        logger.error(detail)
+        return False, detail
+    time.sleep(2)
 
-    try:
-        submenu = page.get_by_text("돼지도체위임현황", exact=True).first
-        submenu.click()
-        time.sleep(5)
-        logger.info("돼지도체위임현황 서브메뉴 클릭")
-    except Exception as e:
-        logger.error(f"돼지도체위임현황 서브메뉴 클릭 실패: {e}")
-        return False
+    ok, detail = click_with_recovery(
+        page, lambda: page.get_by_text("돼지도체위임현황", exact=True).first, "submenu_돼지도체위임현황")
+    if not ok:
+        logger.error(detail)
+        return False, detail
+    time.sleep(5)
 
     dismiss_all_popups(page)
-    return True
+    return True, None
 
 
 def set_date_and_search(page, target_date):
@@ -536,9 +673,11 @@ def run_download():
                 logger.error("로그인 실패! 프로세스를 종료합니다.")
                 return {"files": [], "status": STATUS_LOGIN_FAILED, "error": "축산물원패스 로그인 실패"}
 
-            if not navigate_to_pig_delegation(page):
+            nav_ok, nav_detail = navigate_to_pig_delegation(page)
+            if not nav_ok:
                 logger.error("메뉴 이동 실패! 프로세스를 종료합니다.")
-                return {"files": [], "status": STATUS_NAV_FAILED, "error": "돼지도체위임현황 메뉴 이동 실패"}
+                return {"files": [], "status": STATUS_NAV_FAILED,
+                        "error": f"돼지도체위임현황 메뉴 이동 실패 — {nav_detail}"}
 
             if not set_date_and_search(page, yesterday):
                 logger.error("조회 실패! 프로세스를 종료합니다.")
@@ -550,11 +689,12 @@ def run_download():
 
         except Exception as e:
             logger.error(f"예상치 못한 오류: {e}")
+            detail = ""
             try:
-                page.screenshot(path=os.path.join(download_path, "error_screenshot.png"))
+                detail = " / " + capture_diagnostics(page, "ekape_error")
             except Exception:
                 pass
-            return {"files": [], "status": STATUS_ERROR, "error": str(e)}
+            return {"files": [], "status": STATUS_ERROR, "error": f"{_short_error(e)}{detail}"}
 
         finally:
             browser.close()

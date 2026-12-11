@@ -1,6 +1,8 @@
-"""실패한 TARGET_DATE 추적 — cron 실행 시 소급 재시도용.
+"""실패한 대상일 추적 — 다음 실행 때 자동 소급 재시도용.
 
-저장 위치: state/failed_dates.json
+저장 위치: ops_storage(ADLS 운영 컨테이너, 로컬은 ./state) 의 state/failed_dates_<kind>.json
+  - kind: "ekape"(위탁) / "mainfarm"(본장). 두 잡이 같은 시각에 돌기 때문에 파일을 분리해 쓰기 경합을 피한다.
+  - Container Apps Job 은 실행마다 파일시스템이 초기화되므로 반드시 영속 저장소에 둔다.
 형식:
     {
       "YYYY-MM-DD": {
@@ -11,64 +13,60 @@
       }
     }
 
-7일 룰: first_failed_at 기준 GIVE_UP_AFTER_DAYS 경과 시 목록에서 제거 + 경고.
+포기 룰: first_failed_at 기준 GIVE_UP_AFTER_DAYS(기본 14일) 경과 시 목록에서 제거 + 경고.
+(2026-12 장애처럼 원인이 6일 넘게 지속돼도 회복 후 소급되도록 7일 → 14일로 늘림)
 """
 
-import json
 import logging
+import os
 from datetime import datetime, timezone, timedelta
-from pathlib import Path
+
+import ops_storage
 
 logger = logging.getLogger(__name__)
 
 KST = timezone(timedelta(hours=9))
-STATE_FILE = Path("state") / "failed_dates.json"
-GIVE_UP_AFTER_DAYS = 7
+GIVE_UP_AFTER_DAYS = int(os.getenv("FAILED_DATES_GIVE_UP_DAYS", "14"))
 
 
-def _load():
-    if not STATE_FILE.exists():
-        return {}
-    try:
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
-    except Exception as e:
-        logger.warning(f"[failed_dates] 로드 실패 (빈 상태로 시작): {e}")
-        return {}
+def _path(kind):
+    return f"state/failed_dates_{kind}.json"
 
 
-def _save(data):
-    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    STATE_FILE.write_text(
-        json.dumps(data, indent=2, ensure_ascii=False, sort_keys=True),
-        encoding="utf-8",
-    )
+def _load(kind):
+    data = ops_storage.read_json(_path(kind), default={})
+    return data if isinstance(data, dict) else {}
 
 
-def record(target_date, error_message):
+def _save(kind, data):
+    ops_storage.write_json(_path(kind), data)
+
+
+def record(kind, target_date, error_message):
     """실패 날짜 추가/업데이트."""
-    data = _load()
+    data = _load(kind)
     now = datetime.now(KST).isoformat()
     entry = data.get(target_date) or {"first_failed_at": now, "attempts": 0}
     entry["last_attempted_at"] = now
     entry["attempts"] = entry.get("attempts", 0) + 1
     entry["last_error"] = (str(error_message)[:500] if error_message else "")
     data[target_date] = entry
-    _save(data)
-    logger.info(f"[failed_dates] 기록: {target_date} (attempts={entry['attempts']})")
+    _save(kind, data)
+    logger.info(f"[failed_dates:{kind}] 기록: {target_date} (attempts={entry['attempts']})")
 
 
-def clear(target_date):
+def clear(kind, target_date):
     """성공한 날짜를 목록에서 제거."""
-    data = _load()
+    data = _load(kind)
     if target_date in data:
         del data[target_date]
-        _save(data)
-        logger.info(f"[failed_dates] 성공으로 제거: {target_date}")
+        _save(kind, data)
+        logger.info(f"[failed_dates:{kind}] 성공으로 제거: {target_date}")
 
 
-def pending_for_retry(exclude_date):
-    """소급 재시도 대상 (정렬된 날짜 리스트). 7일 경과분은 포기 처리."""
-    data = _load()
+def pending_for_retry(kind, exclude_date):
+    """소급 재시도 대상 (오래된 날짜부터 정렬). 포기 기한 경과분은 제거."""
+    data = _load(kind)
     now = datetime.now(KST)
     cutoff = now - timedelta(days=GIVE_UP_AFTER_DAYS)
 
@@ -89,9 +87,9 @@ def pending_for_retry(exclude_date):
     if expired:
         for d in expired:
             logger.warning(
-                f"[failed_dates] {GIVE_UP_AFTER_DAYS}일 경과 포기: {d} (info={data[d]})"
+                f"[failed_dates:{kind}] {GIVE_UP_AFTER_DAYS}일 경과 포기: {d} (info={data[d]})"
             )
             del data[d]
-        _save(data)
+        _save(kind, data)
 
     return sorted(eligible)

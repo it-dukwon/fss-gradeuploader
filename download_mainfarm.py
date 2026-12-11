@@ -28,6 +28,9 @@ from download_grades import (
     resolve_ekape_credentials,
     login_ekape,
     dismiss_all_popups,
+    describe_modals,
+    click_with_recovery,
+    capture_diagnostics,
     auto_accept_dialog,
     KST,
     STATUS_OK,
@@ -84,15 +87,23 @@ def navigate_to_mainfarm(page):
     """등급판정결과 → 돼지도체 메뉴 이동.
 
     '돼지도체' 텍스트는 로그인 앱타일에도 있어 단순 get_by_text 가 오매칭 → 좌측 메뉴(frameLeft) 스코프.
+    Returns: (ok, detail)
     """
     logger.info("돼지도체(본장) 메뉴로 이동 중...")
-    try:
-        page.get_by_text("등급판정결과", exact=True).first.click(force=True)
-        time.sleep(2)
-        logger.info("등급판정결과 메뉴 클릭")
-    except Exception as e:
-        logger.error(f"등급판정결과 메뉴 클릭 실패: {e}")
-        return False
+    # 이전엔 force 클릭이라 모달이 떠 있으면 클릭이 오버레이에 먹히고 조용히 지나갔다(2026-12-04~10).
+    # 일반 클릭으로 가로채기를 감지 → 모달 정리 후 재시도, 마지막만 force.
+    ok, detail = click_with_recovery(
+        page, lambda: page.get_by_text("등급판정결과", exact=True).first, "mainfarm_menu_등급판정결과")
+    if not ok:
+        logger.error(detail)
+        return False, detail
+    time.sleep(2)
+
+    # 서브메뉴는 force 클릭(로컬 검증된 방식)이라 모달이 있으면 오버레이에 먹힌다 → 먼저 정리
+    modals = describe_modals(page)
+    if modals:
+        logger.warning(f"서브메뉴 클릭 전 모달 감지: {modals}")
+        dismiss_all_popups(page)
 
     clicked = False
     candidates = [
@@ -108,12 +119,13 @@ def navigate_to_mainfarm(page):
         except Exception as e:
             logger.warning(f"돼지도체 서브메뉴 후보 {i} 실패: {str(e)[:120]}")
 
+    if not clicked:
+        detail = "돼지도체 서브메뉴 클릭 실패(모든 후보) / " + capture_diagnostics(page, "mainfarm_submenu_돼지도체")
+        logger.error(detail)
+        return False, detail
     time.sleep(5)
     dismiss_all_popups(page)
-    if not clicked:
-        logger.error("돼지도체 서브메뉴 클릭 실패(모든 후보)")
-        return False
-    return True
+    return True, None
 
 
 def search_main_grid(page, start_date, end_date):
@@ -454,15 +466,23 @@ def download_mainfarm_results(page, download_path, start_date, end_date):
     page.on("dialog", auto_accept_dialog)
 
     # --- 1) 메인창에서 판정일자 범위로 조회 (행 클릭 전에!) ---
-    if search_main_grid(page, start_date, end_date) != "ok":
-        logger.error("메인 조회 실패 — 중단")
-        return downloaded_files
+    # 조회 폼/그리드를 못 찾은 경우를 '0건'과 구분한다. 예전엔 둘 다 빈 리스트 → no_data 로 보고돼
+    # 메뉴 이동이 모달에 막힌 날(2026-12-04~10)이 실패가 아니라 0건으로 보였다.
+    searched = search_main_grid(page, start_date, end_date)
+    if searched != "ok":
+        detail = f"메인 조회 실패({searched}) / " + capture_diagnostics(page, "mainfarm_search")
+        logger.error(detail)
+        return {"files": [], "status": STATUS_SEARCH_FAILED, "error": detail}
 
     row_count = get_grade_row_count(page)
     logger.info(f"조회 결과 행 수: {row_count}")
-    if row_count is None or row_count <= 0:
-        logger.warning(f"결과 없음 (row_count={row_count})")
-        return downloaded_files
+    if row_count is None or row_count < 0:
+        detail = f"결과 그리드 미발견(row_count={row_count}) / " + capture_diagnostics(page, "mainfarm_grid")
+        logger.error(detail)
+        return {"files": [], "status": STATUS_SEARCH_FAILED, "error": detail}
+    if row_count == 0:
+        logger.info("조회 결과 0건")
+        return {"files": [], "status": STATUS_NO_DATA, "error": None}
 
     # --- 2) 행 단위 반복: 상세팝업(실제 DOM 클릭) → btnExcel 저장 → 닫기 ---
     for i in range(int(row_count)):
@@ -528,8 +548,15 @@ def download_mainfarm_results(page, download_path, start_date, end_date):
                 _wait_popup_gone(page, timeout_s=4)
             time.sleep(0.8)
 
-    logger.info(f"총 {len(downloaded_files)}개 파일 다운로드 완료")
-    return downloaded_files
+    logger.info(f"총 {len(downloaded_files)}/{row_count}개 파일 다운로드 완료")
+    if not downloaded_files:
+        return {"files": [], "status": STATUS_ERROR,
+                "error": f"조회 {row_count}행이지만 다운로드 0건"}
+    error = None
+    if len(downloaded_files) < row_count:
+        error = f"조회 {row_count}행 중 {len(downloaded_files)}건만 다운로드"
+        logger.warning(error)
+    return {"files": downloaded_files, "status": STATUS_OK, "error": error}
 
 
 def run_mainfarm_download():
@@ -561,16 +588,23 @@ def run_mainfarm_download():
         try:
             if not login_ekape(page, ekape_id, ekape_pw):
                 return {"files": [], "status": STATUS_LOGIN_FAILED, "error": "로그인 실패", "start": start_s, "end": end_s}
-            if not navigate_to_mainfarm(page):
-                return {"files": [], "status": STATUS_NAV_FAILED, "error": "돼지도체 메뉴 이동 실패", "start": start_s, "end": end_s}
+            nav_ok, nav_detail = navigate_to_mainfarm(page)
+            if not nav_ok:
+                return {"files": [], "status": STATUS_NAV_FAILED,
+                        "error": f"돼지도체 메뉴 이동 실패 — {nav_detail}", "start": start_s, "end": end_s}
 
-            files = download_mainfarm_results(page, download_path, start_s, end_s)
-            status = STATUS_OK if files else STATUS_NO_DATA
-            logger.info(f"돼지도체 다운로드 결과: {len(files)}건 (status={status})")
-            return {"files": files, "status": status, "error": None, "start": start_s, "end": end_s}
+            res = download_mainfarm_results(page, download_path, start_s, end_s)
+            logger.info(f"돼지도체 다운로드 결과: {len(res['files'])}건 (status={res['status']})")
+            return {**res, "start": start_s, "end": end_s}
         except Exception as e:
             logger.error(f"돼지도체 다운로드 예외: {e}")
-            return {"files": [], "status": STATUS_ERROR, "error": str(e), "start": start_s, "end": end_s}
+            detail = ""
+            try:
+                detail = " / " + capture_diagnostics(page, "mainfarm_error")
+            except Exception:
+                pass
+            return {"files": [], "status": STATUS_ERROR, "error": f"{str(e)[:300]}{detail}",
+                    "start": start_s, "end": end_s}
         finally:
             try:
                 context.close()

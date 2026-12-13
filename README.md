@@ -203,6 +203,25 @@ webapp 등에서 REST로 트리거: `POST .../Microsoft.App/jobs/{잡이름}/sta
 특정 날짜 백필은 start 본문의 템플릿 오버라이드로 `TARGET_DATE` env를 덮어쓰면 된다(그 날짜 1회만, 자동 소급 스킵).
 본장은 `MAINFARM_START_DATE`/`MAINFARM_END_DATE`로 범위 백필 가능(1회 조회, 실패일 추적 안 함).
 
+### 위임현황 과거 데이터 소급 (연도별)
+
+`EKAPE_START_DATE`/`EKAPE_END_DATE`를 주면 ekape 잡이 평상 크롤 대신 `backfill_ekape.py`를 돈다.
+- 위임현황 화면은 위임 1건이 1행이고, 등급판정결과 버튼이 **조회 기간 전체**를 농가별 파일 하나로 내려준다.
+- 파일 안 날짜는 MMDD 뿐이고 연도는 머리글의 조회 시작일에서 온다. **조회 기간이 해를 넘기면 뒤 해의 자료가 앞 해로 적재된다** → 구간을 항상 연도 안에서 자른다(`EKAPE_BACKFILL_CHUNK_MONTHS`, 기본 12).
+- 연 단위 조회는 응답이 14~85초 걸린다. 조회 요청(`selectMndtMngmPig.do`) 응답을 기다린 뒤 행을 읽는다.
+- 업로드는 `EKAPE_BACKFILL_CONTAINER`(기본 `xls-backfill`). 평상 컨테이너(`xls-uploader`)로는 올리지 않는다 — webapp 이 파일마다 즉시 ETL·발송 hook 을 돌리기 때문.
+- 받은 목록(농가·집계 두수·파일 행 수·월별 행 수)은 `fss-crawler-ops/backfill/ekape_manifest.json`. 이미 받은 위임번호는 다시 받지 않는다(`EKAPE_BACKFILL_REDO=true`로 강제). `EKAPE_BACKFILL_DRY_RUN=true`는 조회만 한다.
+- 현재 위임이 살아 있는 농가만 화면에 나온다. 위임이 끝난 농가의 과거 자료는 이 화면에서 받을 수 없다.
+
+### 본장(돼지도체) 과거 데이터 소급
+
+`MAINFARM_BACKFILL_START_DATE`/`MAINFARM_BACKFILL_END_DATE`를 주면 mainfarm 잡이 평상 크롤 대신 `backfill_mainfarm.py`를 돈다.
+- 본장 화면은 (도축일·판정일·작업장·출하자) 1건이 1행이고, 행마다 상세 팝업에서 파일 하나를 받는다. 기본은 한 달씩 조회한다(`MAINFARM_BACKFILL_CHUNK_MONTHS`).
+- 같은 이름의 그리드(`grdGradeJudgeRst`)가 소도체 창(`winSN00030100`)에도 있다. 돼지도체 창(`winSN00030200`)으로 한정해서 찾는다.
+- 조회 요청(`selectGradeJudgeRstPigList.do`)이 끝난 뒤 행을 읽고, 행은 '모든 칸 글자가 같은 줄'로 찾는다. 받은 파일의 작업장명·판정일자가 행과 다르면 올리지 않는다.
+- 업로드는 `MAINFARM_BACKFILL_CONTAINER`(기본 `mainfarm-backfill`). 평상 컨테이너(`mainfarm-uploader`)로는 올리지 않는다.
+- 행별 결과(화면 전체두수·파일 행 수)는 `fss-crawler-ops/backfill/mainfarm_manifest_YYYY.json`. 한 번 실행이 예산(`JOB_BUDGET_SEC`) 안에 못 끝나면 같은 env 로 다시 실행하면 이어받는다(`MAINFARM_BACKFILL_REDO=true`로 강제 재수집).
+
 > ⚠️ CLI `--env-vars` 오버라이드는 컨테이너 env를 통째로 교체하므로 기존 env(시크릿 `secretref:` 포함)를 모두 다시 넘긴다. 예:
 > ```bash
 > az containerapp job start -n fss-crawler-ekape -g rg_dukwon --container-name fss-crawler-ekape \

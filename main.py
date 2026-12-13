@@ -480,7 +480,8 @@ def main():
 
     # .env 로드 전에 외부 주입 여부 먼저 캡처 (수동 백필 판별 — .env의 TARGET_DATE는 무시)
     is_manual_run = any(os.environ.get(k, "").strip()
-                        for k in ("TARGET_DATE", "MAINFARM_START_DATE", "MAINFARM_END_DATE"))
+                        for k in ("TARGET_DATE", "MAINFARM_START_DATE", "MAINFARM_END_DATE",
+                                  "EKAPE_START_DATE", "EKAPE_END_DATE"))
 
     from dotenv import load_dotenv
     load_dotenv()
@@ -493,10 +494,30 @@ def main():
     # 업로드는 잡 env AZURE_STORAGE_CONTAINER=mainfarm-uploader 로 분리(위임현황 xls-uploader 와 양식이 다름).
     # 결과는 grade_upload_logs(job_name=fss-gradeuploader-mainfarm)에 보고 → 실패 시 webapp 알림 대상.
     if only == "mainfarm":
+        # 본장 과거 데이터 범위 소급 (MAINFARM_BACKFILL_START_DATE~END_DATE). 평상 크롤·webapp 보고 없이
+        # 소급만 하고 끝낸다. 파일은 소급 전용 컨테이너로 올라간다.
+        if (os.getenv("MAINFARM_BACKFILL_START_DATE", "").strip()
+                and os.getenv("MAINFARM_BACKFILL_END_DATE", "").strip()):
+            try:
+                from backfill_mainfarm import run_backfill as run_mainfarm_backfill
+                run_mainfarm_backfill(remaining_sec=_remaining_sec)
+            except Exception as e:
+                logger.error(f"[main] 본장 소급 중 예외: {e}")
+            return
         try:
             run_crawler("mainfarm", is_manual_run)
         except Exception as e:
             logger.error(f"[main] 돼지도체(본장) 처리 중 예외 (swallow): {e}")
+        return
+
+    # 위임현황 과거 데이터 범위 소급 (EKAPE_START_DATE~EKAPE_END_DATE, 연도별 분할).
+    # 평상 크롤·webapp 로그 보고 없이 소급만 하고 끝낸다. 파일은 소급 전용 컨테이너로 올라간다.
+    if only == "ekape" and os.getenv("EKAPE_START_DATE", "").strip() and os.getenv("EKAPE_END_DATE", "").strip():
+        try:
+            from backfill_ekape import run_backfill
+            run_backfill(remaining_sec=_remaining_sec)
+        except Exception as e:
+            logger.error(f"[main] 위임현황 소급 중 예외: {e}")
         return
 
     # 축평원 등급 다운로드/업로드 (+ 소급 백필)

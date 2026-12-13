@@ -47,6 +47,8 @@ logger = logging.getLogger(__name__)
 DOWNLOAD_DIR = os.getenv("DOWNLOAD_DIR", "./downloads")
 # 평상 운영 대상일 컷오프(KST 시): 이 시각 '이전' 실행=어제 / '이후'=오늘. (본장 기준 18시)
 MAINFARM_CUTOFF_HOUR = int(os.getenv("MAINFARM_CUTOFF_HOUR", "18"))
+# 상세 엑셀 한 건의 다운로드 대기(ms). 30초로는 큰 파일·느린 날에 넘겨 그 행을 조용히 건너뛰었다.
+DOWNLOAD_TIMEOUT_MS = int(os.getenv("MAINFARM_DOWNLOAD_TIMEOUT_SEC", "60")) * 1000
 
 
 def resolve_date_range():
@@ -325,7 +327,15 @@ def open_detail_popup_for_row(page, row_index):
         function matches(b) {
             const t = bandText(b);
             if (!targetAbatt || t.indexOf(targetAbatt) < 0) return false;
-            return dvars.some(d => d && t.indexOf(d) >= 0);
+            if (!dvars.some(d => d && t.indexOf(d) >= 0)) return false;
+            // 같은 작업장·판정일자 행이 둘 이상일 수 있다(도축일이 다른 묶음: 2026-02-10 부경축공 2행).
+            // 작업장+판정일자만 보면 첫 행을 두 번 받고 둘째 행을 놓친다 → 번호 칸(행 순번)까지 맞춘다.
+            const no = document.querySelector('[id*="grdGradeJudgeRst.body"][id$="cell_' + b + '_0"]');
+            if (no) {
+                const nt = (no.textContent || '').trim();
+                if (nt && nt !== String(rowIdx + 1)) return false;
+            }
+            return true;
         }
         let tp = 0;
         try { const r = grd._getScreenTopRowPos ? grd._getScreenTopRowPos() : null;
@@ -455,6 +465,135 @@ def _close_detail_popup(page, force=False):
         logger.warning(f"팝업 닫기 오류: {e}")
 
 
+def _stable_row_count(page, max_wait=40):
+    """조회 직후 행 수가 2초 동안 그대로일 때까지 기다린 뒤 행 수를 돌려준다.
+    고정 대기(8초)만으로는 조회가 늦게 끝난 날 이전 결과나 일부 행만 읽을 수 있다."""
+    last = get_grade_row_count(page)
+    stable_since = time.time()
+    end = time.time() + max_wait
+    while time.time() < end:
+        time.sleep(0.5)
+        n = get_grade_row_count(page)
+        if n != last:
+            last = n
+            stable_since = time.time()
+        elif time.time() - stable_since >= 2:
+            break
+    return last
+
+
+def _row_expectation(page, row_index):
+    """화면 행의 작업장·판정일자·전체두수 (받은 파일 대조용)."""
+    try:
+        res = page.evaluate(
+            "(rowIdx) => {" + _FIND_WORKFORM_JS + """
+                const wf = findWorkForm(); if (!wf) return null;
+                const ds = wf.grdGradeJudgeRst.getBindDataset();
+                if (!ds || rowIdx >= ds.getRowCount()) return null;
+                const g = (c) => String(ds.getColumn(rowIdx, c) == null ? '' : ds.getColumn(rowIdx, c));
+                return {abatt: g('abattName'), judge: g('judgeDate'), total: g('totalCnt')};
+            }""",
+            row_index,
+        )
+        return res if isinstance(res, dict) else {}
+    except Exception:
+        return {}
+
+
+def _verify_row_file(path, expect):
+    """받은 파일의 머리글(작업장명, 판정일자)과 데이터 행 수가 화면 행과 같은지 본다.
+    같으면 None, 다르면 사유 문자열. 파일을 읽지 못하면 대조하지 않고 통과시킨다."""
+    if not expect:
+        return None
+    try:
+        import xlrd
+        sh = xlrd.open_workbook(path).sheet_by_index(0)
+    except Exception as e:
+        logger.warning(f"  파일 대조 생략(읽기 실패): {str(e)[:120]}")
+        return None
+    house = date = None
+    for r in range(min(5, sh.nrows)):
+        for c in range(sh.ncols):
+            v = str(sh.cell_value(r, c)).strip()
+            if v.startswith("작업장명"):
+                house = v.split(":", 1)[-1].strip()
+            elif v.startswith("판정일자"):
+                date = v.split(":", 1)[-1].strip()
+    data_rows = 0
+    for r in range(5, sh.nrows):
+        seq = str(sh.cell_value(r, 0)).strip()
+        mmdd = str(sh.cell_value(r, 2)).strip().split(".")[0]
+        if seq and mmdd.isdigit():
+            data_rows += 1
+    digits = lambda x: "".join(ch for ch in str(x or "") if ch.isdigit())
+    if house and expect.get("abatt") and house != expect["abatt"]:
+        return f"작업장 {house} != {expect['abatt']}"
+    if date and expect.get("judge") and digits(date) != digits(expect["judge"]):
+        return f"판정일자 {date} != {expect['judge']}"
+    total = digits(expect.get("total"))
+    if total and data_rows != int(total):
+        return f"행 수 {data_rows} != 전체두수 {total}"
+    return None
+
+
+def _download_row_once(page, i, download_path):
+    """row i 의 상세팝업을 열어 엑셀을 저장하고 닫는다. 반환: (저장 경로 | None, 실패 사유)."""
+    opened = open_detail_popup_for_row(page, i)
+    if opened != "ok":
+        _close_detail_popup(page)        # 떠버린 팝업 정리(다음 행 already-exists 방지)
+        _wait_popup_gone(page, timeout_s=4)
+        return None, f"팝업 오픈 실패({opened})"
+
+    # btnExcel '실제 DOM' 가시 요소 확보
+    save_btn = None
+    for _ in range(40):  # ~8초
+        cand = page.query_selector('div[id$="CPCA201.form.btnExcel"], div[id$="CPCA202.form.btnExcel"]')
+        if cand:
+            try:
+                box = cand.bounding_box()
+                if box and box["width"] > 0 and box["height"] > 0:
+                    save_btn = cand
+                    break
+            except Exception:
+                pass
+        time.sleep(0.2)
+    if save_btn is None:
+        _close_detail_popup(page)
+        _wait_popup_gone(page, timeout_s=4)
+        return None, "btnExcel 미발견/화면밖"
+
+    try:
+        # ★ 검증된 유일 경로: 실제 DOM 클릭 + expect_download (download_grades.py 동일)
+        try:
+            save_btn.scroll_into_view_if_needed(timeout=2000)
+        except Exception:
+            pass
+        with page.expect_download(timeout=DOWNLOAD_TIMEOUT_MS) as dl_info:
+            try:
+                save_btn.click(timeout=5000)
+            except Exception:
+                save_btn.click(force=True, timeout=5000)  # viewport 가드 우회 폴백
+        dl = dl_info.value
+        fname = dl.suggested_filename or f"mainfarm_grade_{i}.xls"
+        save_path = os.path.join(download_path, fname)
+        base, ext = os.path.splitext(save_path)
+        n = 1
+        while os.path.exists(save_path):
+            save_path = f"{base}_{n}{ext}"
+            n += 1
+        dl.save_as(save_path)
+        return save_path, ""
+    except Exception as e:
+        return None, f"다운로드 실패: {str(e)[:200]}"
+    finally:
+        _close_detail_popup(page)
+        if not _wait_popup_gone(page, timeout_s=6):
+            logger.warning(f"  행 {i}: 팝업 미닫힘 — 강제 닫기 재시도")
+            _close_detail_popup(page, force=True)
+            _wait_popup_gone(page, timeout_s=4)
+        time.sleep(0.8)
+
+
 def download_mainfarm_results(page, download_path, start_date, end_date):
     """판정일자 범위로 메인 조회 → 각 행마다 상세팝업 → btnExcel 저장 → 닫기 반복."""
     logger.info("돼지도체 다운로드 시작...")
@@ -474,7 +613,7 @@ def download_mainfarm_results(page, download_path, start_date, end_date):
         logger.error(detail)
         return {"files": [], "status": STATUS_SEARCH_FAILED, "error": detail}
 
-    row_count = get_grade_row_count(page)
+    row_count = _stable_row_count(page)
     logger.info(f"조회 결과 행 수: {row_count}")
     if row_count is None or row_count < 0:
         detail = f"결과 그리드 미발견(row_count={row_count}) / " + capture_diagnostics(page, "mainfarm_grid")
@@ -484,69 +623,35 @@ def download_mainfarm_results(page, download_path, start_date, end_date):
         logger.info("조회 결과 0건")
         return {"files": [], "status": STATUS_NO_DATA, "error": None}
 
-    # --- 2) 행 단위 반복: 상세팝업(실제 DOM 클릭) → btnExcel 저장 → 닫기 ---
+    # --- 2) 행 단위 반복: 상세팝업(실제 DOM 클릭) → btnExcel 저장 → 화면 행과 대조 → 닫기 ---
+    # 받은 파일이 그 행의 것인지(작업장·판정일자·두수) 확인하고, 틀리거나 못 받으면 한 번 더 시도한다.
+    failed_rows = []
     for i in range(int(row_count)):
         logger.info(f"[{i + 1}/{row_count}] 행 처리 중...")
-
-        opened = open_detail_popup_for_row(page, i)
-        if opened != "ok":
-            logger.warning(f"  행 {i} 팝업 오픈 실패({opened}) — 닫기 시도 후 건너뜀")
-            _close_detail_popup(page)        # 떠버린 팝업 정리(다음 행 already-exists 방지)
-            _wait_popup_gone(page, timeout_s=4)
-            continue
-
-        # btnExcel '실제 DOM' 가시 요소 확보
-        save_btn = None
-        for _ in range(40):  # ~8초
-            cand = page.query_selector('div[id$="CPCA201.form.btnExcel"], div[id$="CPCA202.form.btnExcel"]')
-            if cand:
+        expect = _row_expectation(page, i)
+        saved = None
+        why = ""
+        for attempt in (1, 2):
+            path, why = _download_row_once(page, i, download_path)
+            if path:
+                bad = _verify_row_file(path, expect)
+                if not bad:
+                    saved = path
+                    break
+                why = f"파일 불일치({bad})"
                 try:
-                    box = cand.bounding_box()
-                    if box and box["width"] > 0 and box["height"] > 0:
-                        save_btn = cand
-                        break
-                except Exception:
+                    os.remove(path)
+                except OSError:
                     pass
-            time.sleep(0.2)
-        if save_btn is None:
-            logger.warning(f"  행 {i}: btnExcel 미발견/화면밖 — 닫기 후 건너뜀")
-            _close_detail_popup(page)
-            _wait_popup_gone(page, timeout_s=4)
-            continue
-
-        try:
-            # ★ 검증된 유일 경로: 실제 DOM 클릭 + expect_download (download_grades.py 동일)
-            try:
-                save_btn.scroll_into_view_if_needed(timeout=2000)
-            except Exception:
-                pass
-            with page.expect_download(timeout=30000) as dl_info:
-                try:
-                    save_btn.click(timeout=5000)
-                except Exception:
-                    save_btn.click(force=True, timeout=5000)  # viewport 가드 우회 폴백
-            dl = dl_info.value
-            fname = dl.suggested_filename or f"mainfarm_grade_{i}.xls"
-            save_path = os.path.join(download_path, fname)
-            base, ext = os.path.splitext(save_path)
-            n = 1
-            while os.path.exists(save_path):
-                save_path = f"{base}_{n}{ext}"
-                n += 1
-            dl.save_as(save_path)
-            downloaded_files.append(save_path)
-            logger.info(f"  -> 저장 완료: {save_path}")
+            logger.warning(f"  행 {i} {attempt}차 실패: {why}")
+            time.sleep(1.5)
+        if saved:
+            downloaded_files.append(saved)
+            logger.info(f"  -> 저장 완료: {saved}")
             if i == 0:
-                _log_xls_summary(save_path)  # 첫 행만 요약(컬럼 확인용)
-        except Exception as e:
-            logger.error(f"  행 {i} 다운로드 실패: {e}")
-        finally:
-            _close_detail_popup(page)
-            if not _wait_popup_gone(page, timeout_s=6):
-                logger.warning(f"  행 {i}: 팝업 미닫힘 — 강제 닫기 재시도")
-                _close_detail_popup(page, force=True)
-                _wait_popup_gone(page, timeout_s=4)
-            time.sleep(0.8)
+                _log_xls_summary(saved)  # 첫 행만 요약(컬럼 확인용)
+        else:
+            failed_rows.append(f"행{i + 1}({expect.get('abatt', '?')} {expect.get('judge', '?')} {expect.get('total', '?')}두): {why}")
 
     logger.info(f"총 {len(downloaded_files)}/{row_count}개 파일 다운로드 완료")
     if not downloaded_files:
@@ -554,7 +659,7 @@ def download_mainfarm_results(page, download_path, start_date, end_date):
                 "error": f"조회 {row_count}행이지만 다운로드 0건"}
     error = None
     if len(downloaded_files) < row_count:
-        error = f"조회 {row_count}행 중 {len(downloaded_files)}건만 다운로드"
+        error = f"조회 {row_count}행 중 {len(downloaded_files)}건만 다운로드 — " + " / ".join(failed_rows)[:600]
         logger.warning(error)
     return {"files": downloaded_files, "status": STATUS_OK, "error": error}
 
